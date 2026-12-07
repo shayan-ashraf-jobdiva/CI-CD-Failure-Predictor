@@ -7,7 +7,8 @@ data/processed/
 mlruns/
 mlflow.db
 mlartifacts/
-models/
-logs/
-models/*
-!models/.gitkeep
+/logs/
+# Only the top-level models/ folder holds trained artefacts. A bare "models/" would also
+# match the source package src/iew/models/ and keep it out of git.
+/models/*
+!/models/.gitkeep
