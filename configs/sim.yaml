@@ -1,0 +1,22 @@
+# Our own instrumented fleet (record it first: python -m iew.sim.fleet --out data/raw/sim).
+# One row = one 1-second tick, so every "minutes" setting below is really "ticks" (seconds).
+data:
+  source: sim
+  raw_dir: data/raw/sim
+  processed_dir: data/processed
+  machines: null
+  sample_interval_s: 1
+  stride: 1
+  sim_close_gap: 3          # merge SLO flaps shorter than 3 s into one incident
+
+labels:
+  horizon_min: 10           # positive = SLO violation starts within the next 10 ticks (10 s)
+  min_incident_len: 3       # ignore SLO blips shorter than 3 s
+  exclude_in_incident: true
+
+features:
+  windows: [5, 15, 60]      # 5 s, 15 s, 60 s
+
+split:
+  train_frac: 0.6
+  val_frac: 0.2

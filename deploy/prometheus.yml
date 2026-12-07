@@ -1,0 +1,15 @@
+global:
+  scrape_interval: 1s     # matches the 1-second tick used to build the training data
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: shop
+    static_configs:
+      - targets: ["shop-1:9101"]
+        labels: {instance_name: svc-1}
+      - targets: ["shop-2:9101"]
+        labels: {instance_name: svc-2}
+
+  - job_name: iew-api
+    static_configs:
+      - targets: ["api:8000"]

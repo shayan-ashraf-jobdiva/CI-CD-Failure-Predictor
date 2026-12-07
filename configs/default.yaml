@@ -1,0 +1,21 @@
+# Default config: Server Machine Dataset (SMD).
+data:
+  source: smd
+  raw_dir: data/raw/smd
+  processed_dir: data/processed
+  machines: null            # null = every machine found in raw_dir; or a list, e.g. [machine-1-1]
+  sample_interval_s: 60     # SMD is sampled once per minute (it ships without timestamps)
+  max_nan_frac: 0.05
+  stride: 5                 # keep every 5th minute after feature building (bounds memory/disk)
+
+labels:
+  horizon_min: 10           # positive = an incident STARTS within the next 10 minutes
+  min_incident_len: 1       # label runs shorter than this are treated as noise
+  exclude_in_incident: true # rows during an ongoing incident are not "early warning" rows
+
+features:
+  windows: [5, 15, 60]      # minutes; all windows look backwards only
+
+split:
+  train_frac: 0.6           # fractions of the *labelled* segment, in time order
+  val_frac: 0.2             # remainder is the test split

@@ -1,0 +1,70 @@
+# Live monitoring demo: two instrumented services under load with random faults,
+# scraped by Prometheus and shown in Grafana.
+#
+#   docker compose -f deploy/docker-compose.yml up --build
+#   Grafana:    http://localhost:3000   (anonymous admin; dashboard "Incident early warning")
+#   Prometheus: http://localhost:9090
+#
+# Inject a fault by hand:
+#   curl -X POST localhost:9101/admin/fault -H 'content-type: application/json' \
+#        -d '{"kind":"memory_leak","ramp_s":40,"hold_s":20}'
+#   kinds: memory_leak cpu_saturation latency_creep db_contention error_burst abrupt_outage
+#
+# NOTE: written for the capstone demo but not executed in the build sandbox (no Docker daemon there).
+
+x-shop: &shop
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+
+services:
+  shop-1:
+    <<: *shop
+    ports: ["9101:9101"]
+  shop-2:
+    <<: *shop
+    ports: ["9102:9101"]
+
+  loadgen:
+    <<: *shop
+    command: ["python", "-m", "iew.sim.loadgen", "--targets", "http://shop-1:9101", "http://shop-2:9101", "--rps", "25"]
+    depends_on: [shop-1, shop-2]
+    restart: unless-stopped
+
+  chaos:
+    <<: *shop
+    command: ["python", "-m", "iew.sim.chaos", "--targets", "http://shop-1:9101", "http://shop-2:9101", "--duration", "86400", "--ref", "120"]
+    depends_on: [shop-1, shop-2]
+    restart: unless-stopped
+
+  # Prediction API with the promoted model baked in: run `make gate` first to create models/champion.joblib
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.api
+    ports: ["8000:8000"]
+
+  # Streams each shop's metrics (once per second) into the API: machine names must match the trained model
+  feeder:
+    <<: *shop
+    command: ["python", "-m", "iew.serve.feeder", "--api", "http://api:8000", "--shops", "svc-1=http://shop-1:9101", "svc-2=http://shop-2:9101"]
+    depends_on: [api, shop-1, shop-2]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]
+    depends_on: [shop-1, shop-2, api]
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus]

@@ -1,0 +1,4 @@
+cooldown: 0
+k: 1
+n: 1
+note: chosen on validation by scripts/tune_smoothing.py

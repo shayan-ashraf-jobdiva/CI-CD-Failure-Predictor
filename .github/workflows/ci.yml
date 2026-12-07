@@ -1,0 +1,89 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: python -m pytest -q
+
+  train-and-gate:
+    # Rebuild the dataset from the recorded fleet data, train, and refuse to continue
+    # unless the champion passes the quality gate (scripts/model_gate.py exits 1 otherwise).
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - name: Build dataset
+        run: python -m iew.data.build --config configs/sim.yaml
+      - name: Train and compare models (tracked in MLflow)
+        run: python -m iew.models.train
+      - name: Quality gate and promotion
+        run: python scripts/model_gate.py --promote
+      - name: API smoke test (contract + training/serving parity)
+        run: |
+          MODEL_PATH=models/champion.joblib python -m uvicorn --factory iew.serve.app:create_app --port 8000 &
+          for i in $(seq 1 30); do curl -sf localhost:8000/health && break; sleep 1; done
+          python scripts/smoke_test.py --api http://localhost:8000 --bundle models/champion.joblib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: champion-model
+          path: |
+            models/champion.joblib
+            models/champion.json
+            models/summary-*.json
+
+  docker:
+    # Build the API image with the promoted model baked in, smoke-test the container, and
+    # publish it to GHCR on pushes to main (the repeatable deployment step).
+    needs: train-and-gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: champion-model
+          path: models
+      - name: Build image
+        run: docker build -f deploy/Dockerfile.api -t iew-api:${{ github.sha }} .
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - name: Smoke-test the container
+        run: |
+          docker run -d --name api -p 8000:8000 iew-api:${{ github.sha }}
+          for i in $(seq 1 40); do curl -sf localhost:8000/health && break; sleep 1; done
+          python scripts/smoke_test.py --api http://localhost:8000 --bundle models/champion.joblib
+          docker logs api | tail -20
+      - name: Publish image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          IMAGE=ghcr.io/$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')/iew-api
+          docker tag iew-api:${{ github.sha }} $IMAGE:${{ github.sha }}
+          docker tag iew-api:${{ github.sha }} $IMAGE:latest
+          docker push $IMAGE:${{ github.sha }}
+          docker push $IMAGE:latest

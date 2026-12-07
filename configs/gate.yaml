@@ -1,0 +1,5 @@
+# Promotion gate (held-out test split). Tighten these as the data grows.
+min_test_pr_auc: 0.50          # absolute floor
+min_lift_over_baseline: 0.20   # must beat the static-threshold baseline by this much PR-AUC
+min_ratio_to_base_rate: 2.0    # PR-AUC must be >= 2x the positive base rate (random scorer = 1x)
+max_val_test_gap: 0.30         # val PR-AUC minus test PR-AUC

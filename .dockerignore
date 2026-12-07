@@ -1,0 +1,12 @@
+data/
+mlruns/
+mlartifacts/
+mlflow.db
+logs/
+.git/
+tests/
+.pytest_cache/
+__pycache__/
+models/*
+!models/champion.joblib
+!models/champion.json

@@ -1,0 +1,33 @@
+{
+  "created_utc": "2026-12-01T21:37:02+00:00",
+  "machines": [
+    "svc-1",
+    "svc-2",
+    "svc-3",
+    "svc-4"
+  ],
+  "tick_s": 1.0,
+  "duration_s": 1500.0,
+  "ref_s": 200.0,
+  "seed": 1,
+  "base_rps": 33.0,
+  "probe": false,
+  "feature_columns": [
+    "req_rate",
+    "err_rate",
+    "lat_mean",
+    "inflight",
+    "db_pool_in_use",
+    "db_pool_waiting",
+    "loop_lag",
+    "cpu_pct",
+    "rss_mb",
+    "threads",
+    "open_fds"
+  ],
+  "slo_columns": [
+    "slo_p95",
+    "slo_err",
+    "slo_violation"
+  ]
+}

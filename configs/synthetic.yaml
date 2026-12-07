@@ -1,0 +1,26 @@
+# Offline smoke-test config: generated data with the same schema as SMD.
+data:
+  source: synthetic
+  processed_dir: data/processed
+  sample_interval_s: 60
+  stride: 1
+  synthetic:
+    n_machines: 6
+    n_minutes: 6000
+    n_metrics: 8
+    n_incidents: 8
+    precursor_min: 12
+    precursor_strength: 4.0
+    seed: 0
+
+labels:
+  horizon_min: 10
+  min_incident_len: 1
+  exclude_in_incident: true
+
+features:
+  windows: [5, 15, 60]
+
+split:
+  train_frac: 0.6
+  val_frac: 0.2
