@@ -2,7 +2,7 @@ PY ?= python
 export PYTHONPATH := src
 DATASET ?= data/processed/6f479210a485
 
-.PHONY: gate serve smoke docker-api install download build build-synthetic record build-sim train diagnose up test
+.PHONY: reset-demo gate serve smoke docker-api install download build build-synthetic record build-sim train diagnose up test
 
 install:
 	$(PY) -m pip install -e ".[dev]"
@@ -72,3 +72,16 @@ tune-smoothing:
 # Full loop in a sandbox: replay drifted traffic -> monitor -> retrain -> hot reload
 drift-demo:
 	$(PY) scripts/drift_demo.py --new-raw-dir data/raw/sim_v2
+
+# Monitor, then retrain only if the monitor recommends it (what the scheduled workflow runs)
+retrain-if-needed:
+	NEW_RAW=$(NEW_RAW) RETRAIN_ARGS="$(ARGS)" bash scripts/retrain_if_needed.sh
+
+# Automated loop against a running API: monitor -> retrain if needed -> hot-deploy -> verify (rollback on failure)
+# Needs ADMIN_TOKEN (same as the API). ARGS=--once for a single cycle, ARGS=--dry-run to never deploy.
+autopilot:
+	$(PY) -m iew.mlops.autopilot --new-raw-dir $(NEW_RAW) $(ARGS)
+
+# Back to the demo starting state (logistic champion, clean logs); run before every rehearsal
+reset-demo:
+	$(PY) scripts/reset_demo.py

@@ -130,6 +130,9 @@ def performance_report(joined: pd.DataFrame, model: IncidentModel, interval_s: f
         "alert_precision": tp / (tp + fp) if tp + fp else float("nan"),
         "alert_recall": tp / int(y.sum()),
         "alert_false_positive_rate": fp / int((~y).sum()),
+        # business view: was each incident warned before users were affected, how early, at what false-alarm cost
+        "n_warned": int(ev["n_warned"]), "incident_recall": ev["incident_recall"],
+        "median_lead_s": ev["median_lead_s"], "false_alarms_per_machine_hour": ev["false_alarms_per_machine_day"] / 24,
     }
 
 
@@ -163,7 +166,14 @@ def run_monitor(dataset_dir: str | Path, bundle_path: str | Path, pred_log: str 
     perf = (performance_report(join_logs(preds, read_jsonl(outcomes, since, until)), model, interval_s, policy)
             if preds else {"insufficient_data": True, "n_scored": 0})
     if reference_pr_auc is None:
-        reference_pr_auc = model.metadata.get("val", {}).get("pr_auc")
+        # same number the gate and the dashboard quote: the held-out TEST PR-AUC recorded at promotion
+        # (champion.json next to the bundle); the bundle itself only carries the validation score
+        reference_pr_auc = None
+        meta_file = Path(bundle_path).with_name("champion.json")
+        if meta_file.exists():
+            reference_pr_auc = (json.loads(meta_file.read_text(encoding="utf-8")).get("test_metrics") or {}).get("pr_auc")
+        if reference_pr_auc is None:
+            reference_pr_auc = model.metadata.get("val", {}).get("pr_auc")
     return {
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "model": {"name": model.name, "dataset_id": model.dataset_id, "threshold": model.threshold},

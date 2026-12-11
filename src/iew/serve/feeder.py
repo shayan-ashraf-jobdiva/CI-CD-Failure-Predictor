@@ -51,7 +51,8 @@ async def run_feeder(api: str, shops: dict[str, str], tick_s: float = 1.0, durat
                     row = trackers[machine].update(await _scrape(session, url))
                     now = time.time()
                     if outcomes:  # ground truth for later performance monitoring: is the SLO violated right now?
-                        outcomes.write(json.dumps({"ts": now, "machine": machine, "slo_violation": int(row["slo_violation"])}) + "\n")
+                        outcomes.write(json.dumps({"ts": now, "machine": machine, "slo_violation": int(row["slo_violation"]),
+                                                    "metrics": {k: float(row[k]) for k in raw}}) + "\n")
                         outcomes.flush()
                     payload = {"machine": machine, "timestamp": now,
                                "metrics": {k: float(row[k]) for k in raw}}

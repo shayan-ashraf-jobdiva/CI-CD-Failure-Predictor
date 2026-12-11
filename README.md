@@ -3,7 +3,7 @@
 MS Data Science capstone (Production AI & MLOps). Predicts, from server metrics, whether an
 incident will **start within the next H minutes**, so operators get a warning before users are hit.
 
-**Status: Stages 1-4 done (data, models + tracking, instrumented fleet, prediction API + CI/CD). Next: drift detection and the retrain / champion-challenger loop.**
+**Status: all stages built and tested (170 tests). Data, models + tracking, instrumented fleet, prediction API, CI/CD (green on GitHub: tests -> train + gate -> Docker -> smoke -> GHCR), monitoring dashboard and the automatic monitor -> retrain -> deploy loop. Never run on GitHub yet: the scheduled `retrain.yml`. Never run here: the Docker Compose / Grafana stack.**
 
 | Stage | Scope | Status |
 |---|---|---|
@@ -11,14 +11,28 @@ incident will **start within the next H minutes**, so operators get a warning be
 | 2 | Models: z-score baseline, Isolation Forest, logistic, LightGBM; MLflow tracking and registry | done (see finding below) |
 | 3 | FastAPI prediction service, quality gate + promotion, Dockerfile, GitHub Actions CI/CD | done (workflow and image not run here, see below) |
 | 4 | Instrumented service, load generator, fault injection, recorded dataset; Prometheus + Grafana compose stack | done (compose stack written, not run here: no Docker daemon in the build sandbox) |
-| 5 | CI/CD with GitHub Actions | |
-| 6 | Drift detection (Evidently) and scheduled retrain / champion-challenger promotion | |
+| 5 | CI/CD with GitHub Actions | done (`ci.yml` green on GitHub; `retrain.yml` untested there) |
+| 6 | Drift detection, dashboard, automatic retrain / champion-challenger / redeploy (autopilot) | done (own PSI+KS monitor instead of Evidently) |
+
+## One-command start (Windows: double-click `start.bat`)
+
+`python scripts/start_app.py` starts the API, replays `data/raw/sim_v2` as live traffic through `/ingest`, writes the prediction and
+outcome logs, runs the **autopilot** every 300 ticks (monitor -> retrain if needed -> hot-deploy -> verify, see
+[Automated retraining and deployment](#automated-retraining-and-deployment)) and opens http://localhost:8000/dashboard. It needs the champion
+model (`models/champion.joblib`); it rebuilds the drift-reference dataset if missing. Ctrl+C stops everything. The traffic is a replay of
+recorded data standing in for production. Options: `--speed` (seconds per tick), `--monitor-every`, `--recording`, `--port`, `--no-browser`,
+`--retrain-cooldown` (seconds between automatic retrains, default 300), `--no-auto-retrain` (only monitor, never redeploy),
+`--from-live-logs` (retrain on the traffic the API actually saw, see below), `--min-live-ticks` (default 1500).
+
+**Before every demo or rehearsal:** `python scripts/reset_demo.py` rebuilds the dataset, retrains, gates and promotes, so the app starts again with
+the logistic champion (`6f479210a485`, test PR-AUC 0.670) and no leftover retrain history. The autopilot replaces `models/champion.joblib`, so after a
+run the app serves whatever it promoted last.
 
 ## Quick start
 
 ```bash
 pip install -e ".[dev]"
-make test                          # 113 tests, no data needed
+make test                          # 170 tests, no data needed
 make build-synthetic               # offline smoke run on generated data
 make download && make build        # real Server Machine Dataset (~460 MB raw)
 ```
@@ -219,8 +233,17 @@ API logs (predictions + outcomes) -> monitor (drift + live PR-AUC) -> retrain on
   dropped because their labels are not known yet.
 - **Retrain** (`mlops/retrain.py`): trains on the new recording only, scores champion and challenger on the new held-out split,
   must pass the quality gate and beat the champion by `--margin` (0.02 PR-AUC). Every decision is written to `models/decisions/`.
+- **Dashboard** (written for non-technical readers: plain-language status, Calm/Watch/Warning per machine, a model-health section and a built-in glossary; light and dark themes, works on phones): `GET /dashboard` on the API (for example http://localhost:8000/dashboard) is one self-contained page, no external assets,
+  read-only. It shows per-machine warning level and alert state with a history chart against the alert line (the 0-100 gauge is a display scale where 50 is the alert threshold, not a probability), the live model and smoothing settings,
+  the latest monitor verdict (`logs/monitor.json`, override with `MONITOR_REPORT`; produce it with `python -m iew.mlops.monitor ... --out logs/monitor.json`),
+  and model swaps since the API started. It polls `/dashboard/data` every 2 s. History is in memory only and clears on a model swap
+  (old scores are on a different scale). It cannot retrain or promote; `/admin/reload` stays token-protected.
 - **Redeploy**: `POST /admin/reload` with `X-Admin-Token` (403 if `ADMIN_TOKEN` unset, 401 if wrong) swaps the model without a restart.
-- `make drift-demo` runs the whole loop in a sandbox (`logs/demo`). `.github/workflows/retrain.yml` schedules it (**untested**).
+- `make drift-demo` runs the whole loop in a sandbox (`logs/demo`). `.github/workflows/retrain.yml` runs daily (**untested on GitHub**): it calls `scripts/retrain_if_needed.sh`, which runs the
+  monitor and retrains only when the monitor exits with code 3 (retrain recommended); no logs means a safe skip, `force=true`
+  overrides, and any other monitor exit code fails the job. That script was exercised locally on four cases (no logs, drift,
+  healthy, monitor crash). The workflow still needs the API's prediction/outcome logs delivered to `logs/` (placeholder step),
+  and a promotion now triggers the `deploy` job (see Automated retraining and deployment).
 
 **Demo result (`data/raw/sim_v2`, traffic raised from ~24 to ~32 req/s):** drift flagged on 8 of 11 metrics; live PR-AUC 0.763
 (reference 0.67) so performance did *not* degrade; the retrain decision came from drift alone. Challenger PR-AUC 0.742 vs champion 0.702
@@ -232,19 +255,79 @@ on the new test split, so it was promoted and hot-reloaded.
 - The new test split is small (598 rows, 90 positives), so a 0.04 PR-AUC gain is within noise. The challenger was *worse* than the
   champion on the old test split (0.603 vs 0.670); the loop optimises for the new regime and can forget the old one.
 - Retraining uses new data only (no replay of old data).
-- The GitHub workflow and Docker images were never executed here.
+- The Docker images and Compose/Grafana stack were never executed here; `retrain.yml` has not run on GitHub.
+
+### What the dashboard monitors
+
+| Requirement | Shown as | Source |
+|---|---|---|
+| Accuracy | live PR-AUC, alert precision / recall / FPR | monitor (predictions joined with outcomes) |
+| Confidence | share of predictions clearly calm or clearly warning (not near the alert line) | API, recent scores |
+| Latency | p50 / p95 prediction latency | API middleware (also Prometheus `iew_predict_latency_seconds`) |
+| Errors | 5xx and rejected-input (4xx) rate | API middleware (also `iew_http_requests_total`) |
+| Drift | PSI per metric, drifted share | monitor |
+| Infrastructure | each machine's CPU, memory, DB pool...; the API's own CPU, memory, threads, uptime | ingested metrics; `psutil` |
+| Business KPI | incidents warned in time, median warning time, false alarms per machine-hour | monitor |
+| Cost | inference cost per 1M predictions = measured latency (CPU-seconds, an upper bound) x `COST_PER_VCPU_HOUR` (default $0.04) | API |
+| Tokens | "not applicable": no LLM in this system | - |
+
+The 0-100 warning level puts probability scores (LightGBM) on the same log-odds scale as logistic regression, so the
+gauge, chart and confidence mean the same thing whichever model is the champion.
+
+## Automated retraining and deployment
+
+`src/iew/mlops/autopilot.py` closes the loop with no human step. One cycle:
+
+```
+monitor (drift + live PR-AUC vs the champion's training data)
+  -> healthy?             stop
+  -> retrain recommended  (skipped while in cooldown) build dataset from the newest data, train challengers,
+                          champion-challenger on the same held-out split + quality gate
+  -> rejected?            stop, champion kept (decision recorded)
+  -> promoted             POST /admin/reload, then verify /health and that /model serves the new dataset id
+  -> verify failed?       restore the previous champion files and reload again (rollback)
+  -> verified             rotate the prediction log so the next check judges the new model on its own traffic
+```
+
+- Runs: `start.bat` / `scripts/start_app.py` (every `--monitor-every` ticks, in the background so traffic keeps flowing), or against
+  any running API: `ADMIN_TOKEN=... python -m iew.mlops.autopilot --new-raw-dir data/raw/sim_v2 [--once | --every 300]`
+  (`make autopilot NEW_RAW=data/raw/sim_v2 ARGS=--once`). `--once` suits cron or Windows Task Scheduler.
+- Safety: a cooldown between retrains (it also holds across `--once` runs, read from the history), the gate and the +0.02 margin
+  still decide promotion, a backup of the champion is kept in `models/backup/`, and every cycle is appended to `logs/autopilot.jsonl`.
+- The dashboard's "Model updates" card shows the last cycle, the number of checks and automatic deployments, and every model swap.
+- CI/CD: `.github/workflows/retrain.yml` now runs daily; a scheduled run promotes for real, and when a model is promoted a `deploy`
+  job builds the API image with the new champion, smoke-tests the container and pushes `ghcr.io/<repo>/iew-api:model-<dataset id>`
+  and `:latest`. Manual runs default to dry run. **Untested on GitHub**, like the other workflows.
+- Tests: `tests/test_autopilot.py` (no traffic, healthy, drift -> deploy -> verified, failed deploy -> rollback, cooldown across runs, dry run).
+
+**Local run (this machine, `start_app.py --monitor-every 150 --retrain-cooldown 120`, replaying `data/raw/sim_v2`):**
+the first cycle detected drift, retrained, promoted LightGBM (`6f479210a485 -> 0d2b03db25b8`), hot-reloaded the API and verified it;
+the next cycle was healthy; later cycles flagged drift again (the replay walks through the recording in time order, so memory and
+open files creep up) and, after the cooldown, rejected the new challenger because it did not beat the champion (0.753 vs 0.753).
+By default retraining uses the configured recording (`--new-raw-dir`). **Retraining from live logs** (`--from-live-logs`): the outcome log
+now also stores the raw metrics of every tick, `mlops/live_data.py` converts the logs into a recording (per-machine ticks renumbered, the
+incident-free leading rows become the normaliser reference, at least 100 of them), and the autopilot retrains on that. It waits until
+`--min-live-ticks` ticks per machine exist (otherwise the champion-challenger test set is too small to be fair), and says so in the dashboard.
+On `data/raw/sim_v2` replayed through the API: three cycles waited (445, 838, 1249 of 1500 ticks), the fourth retrained and deployed
+(`6f479210a485 -> c3bea2159dc6`, LightGBM, +0.039 PR-AUC on the new test split). With fewer ticks (1200) an earlier run of the same
+experiment *rejected* the challenger, which is the safeguard working: drift alone does not mean the old model is worse. The live data
+here is the replayed recording, so this shows the mechanism, not an independent test of generalisation.
+
+The monitor compares live PR-AUC with the champion's **test** PR-AUC (from `models/champion.json`, the number the gate and dashboard quote), not the
+validation score.
 
 ## Layout
 
 ```
 configs/        default.yaml (SMD), synthetic.yaml (offline)
-scripts/        tune_smoothing.py, drift_demo.py, download_smd.py, diagnose_precursors.py, evaluate_by_fault.py, model_gate.py, smoke_test.py, live_e2e.py
+scripts/        start_app.py, reset_demo.py, retrain_if_needed.sh, tune_smoothing.py, drift_demo.py, download_smd.py, diagnose_precursors.py, evaluate_by_fault.py, model_gate.py, smoke_test.py, live_e2e.py
 deploy/         Dockerfile (sim), Dockerfile.api, docker-compose.yml, prometheus.yml, grafana/ (datasource + dashboard)
 .github/        workflows/ci.yml
 src/iew/        config.py, data/{smd,synthetic,validate,labels,features,split,build}.py,
                 models/{normalize,scorers,metrics,bundle,train}.py,
                 sim/{faults,app,loadgen,collector,fleet,chaos,analysis}.py, data/sim.py,
-                serve/{app,loading,feeder,smoothing}.py, models/gate.py, mlops/{monitor,retrain}.py
-tests/          labels, features (causality), split (leakage), validation, SMD loader, build,
+                serve/{app,loading,feeder,smoothing,dashboard,service_stats}.py, models/gate.py,
+                mlops/{monitor,retrain,autopilot,live_data}.py
+tests/          live_data (logs -> training data, live-log autopilot), autopilot, dashboard, monitor, serve, labels, features (causality), split (leakage), validation, SMD loader, build,
                 metrics (hand-computed), normaliser, training protocol, bundle, MLflow registry
 ```

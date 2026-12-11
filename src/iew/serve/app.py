@@ -3,6 +3,7 @@
     POST /ingest         one raw metric tick for a machine; returns the risk score once its history is long enough
     POST /predict/batch  score already-computed feature rows (offline / debugging)
     GET  /model          loaded model metadata and the exact input contract
+    GET  /dashboard      live read-only dashboard (machines, model, monitor verdict, model swaps)
     GET  /health         200 when a model is loaded, 503 otherwise
     GET  /metrics        Prometheus metrics (latency, alert counts, per-machine risk, errors)
 
@@ -29,17 +30,46 @@ from pathlib import Path
 
 import pandas as pd
 from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, Histogram, generate_latest
 from pydantic import BaseModel, Field
 
 from ..data.features import build_features
 from ..models.bundle import IncidentModel
+from .dashboard import DASHBOARD_HTML, autopilot_summary, monitor_summary
 from .loading import load_model_from_env
+from .service_stats import ServiceStats
 from .smoothing import AlertSmoother, SmoothingConfig
 
 MAX_MACHINES = 5000
 MAX_BATCH = 1000
+DASHBOARD_HISTORY = 120  # scores kept per machine for the dashboard sparkline
+DASHBOARD_EVENTS = 20
 _FEATURE = re.compile(r"^(?P<metric>.+)__(?:mean|std|delta|dev)_(?P<w>\d+)$")
+
+
+WATCH_LEVEL = 30  # display only: a warning level from here up (below the alert line at 50) is shown as "watch"
+
+
+def warning_level(score: float, threshold: float, scale: float = 1.5) -> float:
+    """Display-only 0-100 gauge: 50 is exactly the alert threshold, higher is closer to/above it.
+    It is a squashed distance to the threshold, NOT a probability of an incident."""
+    z = max(-30.0, min(30.0, (score - threshold) / scale))
+    return round(100.0 / (1.0 + math.exp(-z)), 1)
+
+
+PROBABILITY_SCORERS = {"lightgbm"}  # scorers that output P(incident) in [0, 1] instead of log-odds
+
+
+def display_level(score: float, model: IncidentModel) -> float:
+    """``warning_level`` on a common scale: probability scores are mapped to log-odds first, so the
+    0-100 gauge means the same thing whichever model type is the champion."""
+    if model.name in PROBABILITY_SCORERS:
+        def logit(p: float) -> float:
+            p = min(max(p, 1e-6), 1 - 1e-6)
+            return math.log(p / (1 - p))
+        return warning_level(logit(score), logit(model.threshold))
+    return warning_level(score, model.threshold)
 
 
 class Tick(BaseModel):
@@ -77,6 +107,8 @@ class Predictor:
         self.needed = max(self.windows) + 1  # rolling(w) needs w rows; delta over w needs w + 1
         self.buffers: dict[str, deque] = {}
         self.smoothers: dict[str, AlertSmoother] = {}
+        self.recent: dict[str, deque] = {}  # dashboard only: (score, alert) per machine
+        self.events: deque = deque(maxlen=DASHBOARD_EVENTS)
         self.lock = threading.Lock()
         self.log_path = Path(log_path) if log_path else None
         if self.log_path:
@@ -94,7 +126,33 @@ class Predictor:
             if not keep:
                 self.buffers.clear()
             self.smoothers.clear()
+            self.recent.clear()  # scores from the old model are on a different scale
+            self.events.append({"time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                "text": f"model swapped to {model.name} (dataset {model.dataset_id})"})
         return keep
+
+    def snapshot(self) -> dict:
+        """Read-only view for the dashboard."""
+        with self.lock:
+            machines = []
+            for name, buf in self.buffers.items():
+                rec = list(self.recent.get(name, ()))
+                levels = [display_level(r[0], self.model) for r in rec]
+                alert = bool(rec[-1][1]) if rec else None
+                status = "warming" if not rec else "alert" if alert else "watch" if levels[-1] >= WATCH_LEVEL else "calm"
+                machines.append({"machine": name, "buffered": len(buf), "needed": self.needed,
+                                 "score": rec[-1][0] if rec else None, "alert": alert, "status": status,
+                                 "level": levels[-1] if rec else None, "levels": levels,
+                                 "history": [r[0] for r in rec],
+                                 "metrics": dict(zip(self.raw, buf[-1])) if buf else {}})
+            events = list(self.events)
+            levels_all = [display_level(r[0], self.model) for name in self.recent for r in self.recent[name]]
+        machines.sort(key=lambda m: (not m["alert"], m["machine"]))
+        # Confidence: how decisive recent predictions are. "Clear" = far from the alert line (level < 30 or > 70).
+        clear = sum(1 for lv in levels_all if lv < 30 or lv > 70)
+        confidence = {"n": len(levels_all), "clear_share": clear / len(levels_all) if levels_all else None,
+                      "mean_distance": float(sum(abs(lv - 50) for lv in levels_all) / len(levels_all)) if levels_all else None}
+        return {"machines": machines[:48], "events": events, "confidence": confidence}
 
     def features_for(self, history: list[list[float]]) -> pd.DataFrame:
         feats = build_features(pd.DataFrame(history, columns=self.raw), self.windows)
@@ -128,6 +186,7 @@ class Predictor:
             if smoother is None:
                 smoother = self.smoothers[tick.machine] = AlertSmoother(self.smoothing)
             alert = smoother.push(raw_alert)
+            self.recent.setdefault(tick.machine, deque(maxlen=DASHBOARD_HISTORY)).append((score, alert))
         out |= {"status": "ok", "risk_score": score, "alert": alert, "raw_alert": raw_alert,
                 "threshold": self.model.threshold, "horizon_ticks": self.model.horizon_min}
         if self.log_path:
@@ -183,11 +242,14 @@ def create_app(model: IncidentModel | None = None, source: str = "injected", log
         yield
 
     app = FastAPI(title="Incident Early-Warning API", version="0.1.0", lifespan=lifespan)
+    stats = ServiceStats()
 
     @app.middleware("http")
     async def count_requests(request: Request, call_next):
+        t0 = time.perf_counter()
         response = await call_next(request)
-        path = request.url.path if request.url.path in {"/ingest", "/predict/batch", "/model", "/health", "/metrics"} else "other"
+        stats.record(request.url.path, response.status_code, time.perf_counter() - t0)
+        path = request.url.path if request.url.path in {"/ingest", "/predict/batch", "/model", "/health", "/metrics", "/dashboard", "/dashboard/data"} else "other"
         m_http.labels(path=path, status=str(response.status_code)).inc()
         return response
 
@@ -254,6 +316,16 @@ def create_app(model: IncidentModel | None = None, source: str = "injected", log
         g_info.labels(model=mdl.name, dataset_id=mdl.dataset_id, source=src).set(1)
         return {"previous": previous, "current": {"name": mdl.name, "dataset_id": mdl.dataset_id, "source": src},
                 "kept_machine_history": kept_history}
+
+    @app.get("/dashboard", response_class=HTMLResponse)
+    def dashboard() -> HTMLResponse:
+        return HTMLResponse(DASHBOARD_HTML)
+
+    @app.get("/dashboard/data")
+    def dashboard_data() -> dict:
+        p = predictor()
+        return {"model": model_info(), "monitor": monitor_summary(), "autopilot": autopilot_summary(),
+                "service": stats.snapshot(), **p.snapshot()}
 
     @app.get("/metrics")
     def metrics() -> Response:

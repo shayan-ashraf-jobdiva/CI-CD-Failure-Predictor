@@ -92,6 +92,8 @@ def test_performance_good_predictions():
     rep = performance_report(_logs(good=True), STUB, 1.0, LOOSE)
     assert not rep["insufficient_data"]
     assert rep["pr_auc"] > 0.9 and rep["alert_recall"] > 0.9 and rep["n_incidents"] == 2
+    assert rep["n_warned"] == 2 and rep["incident_recall"] == 1.0 and rep["median_lead_s"] > 0  # business KPIs
+    assert rep["false_alarms_per_machine_hour"] >= 0
 
 
 def test_performance_random_predictions_are_near_base_rate():

@@ -1,24 +1,108 @@
-# UNTESTED: written but never executed (no runner available while building). Review before enabling.
-name: retrain
+# Continuous training + continuous deployment (CT/CD).
+# UNTESTED on GitHub: written but never executed there (no runner was available while building).
+# The decision logic lives in scripts/retrain_if_needed.sh, which WAS run locally (see README); the
+# same loop runs locally, end to end, with python -m iew.mlops.autopilot (or start.bat).
+#
+#   monitor -> retrain only if recommended -> promote only if the challenger wins and passes the gate
+#   -> build the API image with the new champion -> smoke-test the container -> publish to GHCR
+name: monitor-retrain-deploy
 on:
-  schedule: [{cron: "0 3 * * 1"}]   # weekly
+  schedule: [{cron: "0 3 * * *"}]   # daily; scheduled runs promote and deploy for real
   workflow_dispatch:
     inputs:
       new_raw_dir: {description: "Recording directory with new data", default: "data/raw/sim_v2"}
-      dry_run: {description: "Evaluate only, do not promote", default: "true"}
+      force: {description: "Retrain even if the monitor is quiet", default: "false"}
+      dry_run: {description: "Evaluate only, do not promote or deploy", default: "true"}
+
+permissions:
+  contents: read
+
 jobs:
-  retrain:
+  monitor-and-retrain:
     runs-on: ubuntu-latest
+    outputs:
+      triggered: ${{ steps.trigger.outputs.triggered }}
+      promoted: ${{ steps.trigger.outputs.promoted }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12", cache: pip}
       - run: pip install -e ".[dev]"
-      - name: Retrain, challenge the champion, record the decision
+
+      - name: Rebuild the dataset and bootstrap a champion (CI starts from a clean checkout)
+        run: |
+          python -m iew.data.build --config configs/sim.yaml
+          if [ ! -f models/champion.joblib ]; then
+            python -m iew.models.train
+            python scripts/model_gate.py --promote
+          fi
+
+      # PLACEHOLDER: in production, download the API's prediction/outcome logs here (object storage,
+      # a log volume, ...) into logs/predictions.jsonl and logs/outcomes.jsonl. Without them the
+      # trigger step skips safely with "no logs" unless force=true.
+
+      - name: Monitor, then retrain only if recommended
+        id: trigger
+        env:
+          NEW_RAW: ${{ github.event.inputs.new_raw_dir || 'data/raw/sim_v2' }}
+          FORCE: ${{ github.event.inputs.force || 'false' }}
+          DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || github.event.inputs.dry_run }}
         run: |
           ARGS=""
-          if [ "${{ github.event.inputs.dry_run || 'true' }}" = "true" ]; then ARGS="--dry-run"; fi
-          python -m iew.mlops.retrain --new-raw-dir "${{ github.event.inputs.new_raw_dir || 'data/raw/sim_v2' }}" \
-            --base-config configs/sim.yaml $ARGS
+          if [ "$DRY_RUN" = "true" ]; then ARGS="--dry-run"; fi
+          RETRAIN_ARGS="$ARGS" bash scripts/retrain_if_needed.sh
+
+      - name: Summary
+        run: echo "triggered=${{ steps.trigger.outputs.triggered }} promoted=${{ steps.trigger.outputs.promoted }} reason=${{ steps.trigger.outputs.reason }}" >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/upload-artifact@v4
-        with: {name: retrain-decisions, path: models/decisions/}
+        if: always()
+        with:
+          name: monitor-and-retrain
+          path: |
+            logs/monitor.json
+            models/decisions/
+            models/champion.json
+            models/champion.joblib
+          if-no-files-found: ignore
+
+  deploy:
+    # Only runs when a new champion was promoted: ship it the same way ci.yml ships a release.
+    needs: monitor-and-retrain
+    if: needs.monitor-and-retrain.outputs.promoted == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: monitor-and-retrain
+          path: models-new
+      - name: Use the promoted champion
+        run: |  # upload-artifact strips the common path prefix, so locate the files instead of assuming it
+          cp "$(find models-new -name champion.joblib | head -1)" models/champion.joblib
+          cp "$(find models-new -name champion.json | head -1)" models/champion.json
+      - name: Build image
+        run: docker build -f deploy/Dockerfile.api -t iew-api:retrain-${{ github.run_id }} .
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip}
+      - run: pip install -e ".[dev]"
+      - name: Smoke-test the container (contract + training/serving parity with the new model)
+        run: |
+          docker run -d --name api -p 8000:8000 iew-api:retrain-${{ github.run_id }}
+          for i in $(seq 1 40); do curl -sf localhost:8000/health && break; sleep 1; done
+          python scripts/smoke_test.py --api http://localhost:8000 --bundle models/champion.joblib
+      - name: Publish image
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          IMAGE=ghcr.io/$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')/iew-api
+          DATASET=$(python -c "import json;print(json.load(open('models/champion.json'))['dataset_id'])")
+          for tag in "model-$DATASET" latest; do
+            docker tag iew-api:retrain-${{ github.run_id }} $IMAGE:$tag
+            docker push $IMAGE:$tag
+          done
+          echo "Deployed $IMAGE:model-$DATASET" >> "$GITHUB_STEP_SUMMARY"
+      # Optional: a live server that pulls :latest (e.g. watchtower) picks the new image up here, or call
+      # its /admin/reload after copying the new champion onto its model volume.
